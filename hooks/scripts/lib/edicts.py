@@ -25,13 +25,18 @@ Schema:
     [[edicts]]
     id = "E01"
     text = "禁止使用 mongoose，统一用 prisma"
+    short = "No mongoose; use prisma"  # optional per-turn form
     severity = "must"   # must (default) | should
     deny_edit = ['''from ["']mongoose["']''']  # optional, list of regexes
     deny_bash = ['''npm (i|install) mongoose''']  # optional, list of regexes
     note = "已统一到 prisma；mongoose 在 PR #142 移除"  # optional
 
 `text` is what the agent sees in the soft-layer injection — it must be
-short and imperative. `deny_edit` / `deny_bash` are what the hard layer
+short and imperative. `short` (optional) is a one- or two-sentence form
+the per-turn reminder shows instead of `text`; the SessionStart contract
+shows `text` unless the hook-output cap forces the short form (see
+`render_injection`). `deny_edit` /
+`deny_bash` are what the hard layer
 matches; missing → soft-layer only. `severity = "should"` downgrades the
 edict to soft-layer only (no DENY).
 
@@ -69,11 +74,12 @@ class Edict:
     equality, a readable repr — and nothing else.
     """
 
-    __slots__ = ("id", "text", "severity", "note", "deny_edit", "deny_bash",
-                 "_compiled_edit", "_compiled_bash")
+    __slots__ = ("id", "text", "severity", "note", "short", "deny_edit",
+                 "deny_bash", "_compiled_edit", "_compiled_bash")
 
     def __init__(
         self, *, id: str, text: str, severity: str, note: str = "",
+        short: str = "",
         deny_edit: tuple[str, ...] = (), deny_bash: tuple[str, ...] = (),
         _compiled_edit: tuple[tuple[str, re.Pattern[str]], ...] = (),
         _compiled_bash: tuple[tuple[str, re.Pattern[str]], ...] = (),
@@ -82,6 +88,8 @@ class Edict:
         self.text = text
         self.severity = severity  # "must" | "should"
         self.note = note
+        # The per-turn form of `text`; "" = none, the reminder shows `text`.
+        self.short = short
         self.deny_edit = deny_edit
         self.deny_bash = deny_bash
         # Compiled regex pairs: (source, compiled). A source whose compile
@@ -90,7 +98,7 @@ class Edict:
         self._compiled_bash = _compiled_bash
 
     def _key(self) -> tuple:
-        return (self.id, self.text, self.severity, self.note,
+        return (self.id, self.text, self.severity, self.note, self.short,
                 self.deny_edit, self.deny_bash)
 
     def __eq__(self, other: object) -> bool:
@@ -102,6 +110,7 @@ class Edict:
     def __repr__(self) -> str:
         return (f"Edict(id={self.id!r}, text={self.text!r}, "
                 f"severity={self.severity!r}, note={self.note!r}, "
+                f"short={self.short!r}, "
                 f"deny_edit={self.deny_edit!r}, deny_bash={self.deny_bash!r})")
 
     @property
@@ -243,6 +252,14 @@ def _parse_one(raw: dict) -> Edict | None:
     if not isinstance(note, str):
         note = str(note)
 
+    # `short` is shown INSTEAD of `text` on some turns, so a value that is
+    # not a string is dropped rather than coerced like `note`: `str(["x"])`
+    # would put a Python list literal in front of the agent as the rule.
+    short = raw.get("short", "")
+    if not isinstance(short, str):
+        _warn(f"edict {eid}: short {short!r} is not a string, ignoring it")
+        short = ""
+
     def _coerce_pat_list(field_name: str) -> list[str]:
         v = raw.get(field_name, [])
         if v is None:
@@ -269,6 +286,7 @@ def _parse_one(raw: dict) -> Edict | None:
         text=text.strip(),
         severity=severity,
         note=note.strip(),
+        short=short.strip(),
         deny_edit=tuple(edit_src),
         deny_bash=tuple(bash_src),
         _compiled_edit=edit_pats,
@@ -372,6 +390,14 @@ _INJECT_STRINGS = {
         "should": "⚠️ should",
         "ew_unit": "Edit/Write",
         "bash_unit": "Bash",
+        "short_tag": "*(short)*",
+        "short_file_tag": "*(short, file)*",
+        "legend_contract": "*(short)* = full text in the session-start contract",
+        "legend_file": (
+            "*(short, file)* = full text: Read `{path}` or run "
+            "`/cc-enforcer:edict list`"
+        ),
+        "legend_join": "; ",
     },
     "zh": {
         "title": "## 🏛️ 圣旨（项目自定义硬规则；优先级 > 通用 12 条）",
@@ -391,8 +417,40 @@ _INJECT_STRINGS = {
         "should": "⚠️ should",
         "ew_unit": "Edit/Write",
         "bash_unit": "Bash",
+        "short_tag": "*（简写）*",
+        "short_file_tag": "*（简写·文件）*",
+        "legend_contract": "*（简写）* = 全文见会话开始时的契约",
+        "legend_file": (
+            "*（简写·文件）* = 全文请 Read `{path}` 或运行 "
+            "`/cc-enforcer:edict list`"
+        ),
+        "legend_join": "；",
     },
 }
+
+
+def is_short_legend(line: str) -> bool:
+    """Whether `line` is the legend `render_injection` writes under the table.
+
+    The legend explains the short-row tags, so a clipped table must keep
+    it as long as a kept row carries a tag
+    (`inject_context_impl._clip_edicts`). It starts with `> ` and a tag, in
+    any registered language.
+    """
+    return any(
+        line.startswith("> " + s[key])
+        for s in _INJECT_STRINGS.values()
+        for key in ("short_tag", "short_file_tag")
+    )
+
+
+def has_short_tag(text: str) -> bool:
+    """Whether `text` contains a short-row tag, in any registered language."""
+    return any(
+        s[key] in text
+        for s in _INJECT_STRINGS.values()
+        for key in ("short_tag", "short_file_tag")
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -400,6 +458,8 @@ _INJECT_STRINGS = {
 # --------------------------------------------------------------------------- #
 def render_injection(
     edicts: list[Edict], *, lang: str | None = None, chrome: bool = True,
+    short_ids: frozenset[str] = frozenset(),
+    in_contract: frozenset[str] = frozenset(),
 ) -> str:
     """Render the edicts as a compact markdown block for injection.
 
@@ -419,6 +479,21 @@ def render_injection(
     character of the per-turn injection is paid again on every prompt.
     The data rows are identical either way, so the elision boundary in
     `inject_context._clip_edicts` sees the same shape.
+
+    `short_ids` names the edicts whose `short` form replaces `text` in
+    this rendering; an id whose edict has no `short` renders its `text`.
+    Every shortened row ends with a short tag, and one legend line under
+    the table says where the full text of each tag's rows is — written
+    once, so the edicts file path is not repeated on every row. The
+    legend must be true: `in_contract` names the edicts whose full row
+    the SessionStart injection delivered
+    (`inject_context_impl._session_start_row_ids`); they get `short_tag`,
+    explained as "in the session-start contract". Any other shortened row
+    gets `short_file_tag`, explained by the edicts file `edicts_path()`
+    resolves and `/cc-enforcer:edict list`. The legend names only the
+    tags the table uses. The per-turn caller shortens every edict that
+    has a `short`; SessionStart shortens only to stay under the
+    hook-output cap (`inject_context_impl._session_start_parts`).
     """
     if not edicts:
         return ""
@@ -426,6 +501,7 @@ def render_injection(
     lines = ["", "---", "", s["title"], ""]
     if chrome:
         lines += [s["intro"], ""]
+    tags_used: set[str] = set()
     lines += [
         f"| {s['th_id']} | {s['th_sev']} | {s['th_imp']} | {s['th_hard']} |",
         "|----|----------|-----------|---------------|",
@@ -438,10 +514,25 @@ def render_injection(
         if e._compiled_bash:
             hard_bits.append(f"{s['bash_unit']} × {len(e._compiled_bash)}")
         hard = " · ".join(hard_bits) if hard_bits else "—"
+        shortened = bool(e.short) and e.id in short_ids
+        text = e.short if shortened else e.text
         # Escape pipes in the text to keep the markdown table well-formed.
-        text = e.text.replace("|", r"\|").replace("\n", " ")
+        text = text.replace("|", r"\|").replace("\n", " ")
+        if shortened:
+            tag = "short_tag" if e.id in in_contract else "short_file_tag"
+            tags_used.add(tag)
+            text = f"{text} {s[tag]}"
         lines.append(f"| `{e.id}` | {sev} | {text} | {hard} |")
     lines.append("")
+    if tags_used:
+        clauses: list[str] = []
+        if "short_tag" in tags_used:
+            clauses.append(s["legend_contract"])
+        if "short_file_tag" in tags_used:
+            found = edicts_path()
+            source = str(found) if found is not None else _EDICTS_FILENAME
+            clauses.append(s["legend_file"].format(path=source))
+        lines += ["> " + s["legend_join"].join(clauses), ""]
     if chrome:
         lines += [s["footer"], ""]
     return "\n".join(lines)

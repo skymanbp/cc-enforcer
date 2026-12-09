@@ -42,6 +42,7 @@ Format: TOML, array of tables.
 [[edicts]]
 id = "E01"                                  # required: unique short id
 text = "No mongoose — this project uses prisma"  # required: imperative text shown to the agent
+short = "No mongoose; use prisma"           # optional: the per-turn form of text
 severity = "must"                           # "must" (default) | "should"
 deny_edit = ['''from ["']mongoose["']''']   # optional: regex list, matched against Edit/Write content
 deny_bash = ['''npm (i|install) mongoose''']  # optional: regex list, matched against Bash commands
@@ -59,6 +60,7 @@ severity = "should"                         # soft layer only: injected as remin
 |---|---|---|---|
 | `id` | yes | string | Unique short id (any string). Appears in deny reasons. |
 | `text` | yes | string | Imperative one-liner the agent sees in the injection. |
+| `short` | no | string | One or two sentences the per-turn table always shows instead of `text`, and SessionStart falls back to before dropping the row (§3). A value that is not a string is ignored with a stderr warning. |
 | `severity` | no (default `must`) | `"must"` \| `"should"` | `must` = physically DENY on regex match. `should` = soft reminder only. |
 | `deny_edit` | no | list[string] | Regexes matched against Edit/Write `new_string` / `content`. |
 | `deny_bash` | no | list[string] | Regexes matched against Bash `command`. |
@@ -81,8 +83,8 @@ severity = "should"                         # soft layer only: injected as remin
 
 | Layer | When | Behavior |
 |---|---|---|
-| Soft (SessionStart) | At session boot, and again after every compaction | All edicts (must + should) injected as a markdown table under the contract. |
-| Soft (UserPromptSubmit) | Every user turn | The same table, without its intro and footer sentences, under the per-turn reminder. |
+| Soft (SessionStart) | At session boot, and again after every compaction | All edicts (must + should) injected as a markdown table under the contract, each with its full `text` unless the hook-output cap forces an edict with a `short` down to it. |
+| Soft (UserPromptSubmit) | Every prompt the person submits | The same table, without its intro and footer sentences, under the per-turn reminder. An edict with a `short` always shows it there, with a tag; one legend line under the table says where the full text is. Nothing at all for a background-task notification, or for a second prompt delivered in the same model request ([`ARCHITECTURE.md`](./ARCHITECTURE.md) §2.2). |
 | Hard (`PreToolUse(Edit\|Write)`) | When agent calls Edit / Write | For each `must` edict with `deny_edit`: scan `new_string` / `content`. First match → DENY with reason naming the edict id. |
 | Hard (`PreToolUse(Bash)`) | When agent calls Bash | For each `must` edict with `deny_bash`: scan `command`. First match → DENY. |
 
@@ -91,6 +93,37 @@ mid-session is live on the next prompt. When the injection would exceed
 Claude Code's 10,000-character hook-output cap, the edict table is what
 yields — clipped at whole rows, with a notice of how many were elided — and
 the contract stays whole ([`ARCHITECTURE.md`](./ARCHITECTURE.md) §2.2).
+
+### `short` — the per-turn form
+
+An edict with a `short` is always shown in its short form per turn. Every
+short row ends with a short tag, and one legend line under the table says
+where the full text of each tag's rows is — written once per injection, so
+the edicts file path is not repeated on every row. The legend is true in
+both injections, and names only the tags the table uses:
+
+| SessionStart delivered the edict's full row | Tag on the short row | Legend clause |
+|---|---|---|
+| yes | *(short)* | *(short)* = full text in the session-start contract |
+| no (downgraded or elided there) | *(short, file)* | *(short, file)* = full text: Read `<edicts file>` or run `/cc-enforcer:edict list` — the path is the file the loader read (§2) |
+
+With both kinds in one table the legend carries both clauses, joined by
+`; `. (`zh`: `*（简写）*` and `*（简写·文件）*`.) When the cap clips the table,
+the legend is kept under the kept rows as long as one of them carries a
+tag, and its length counts against the cap like a row.
+
+SessionStart shows every edict's full `text` while the injection fits the
+10,000-character cap. When it does not, edicts that have a `short` are
+downgraded to it one at a time, from the last row of the table upwards
+(elision keeps a prefix of the table in file order, so the first rows
+keep their full text longest), until it fits; a downgraded row carries the
+file tag. Only rows that still do not fit are elided, with the usual
+notice. Edicts without `short` are never downgraded, and keep their full
+`text` in both places. Neither layer reorders rows: there is no `must`
+before `should` priority, the file order decides. `/cc-enforcer:edict list`
+prints both forms. Hard enforcement never reads the rendered table: the
+DENY layers match `deny_edit` / `deny_bash`, and the deny reason quotes the
+full `text`.
 
 ### Language
 
@@ -153,7 +186,7 @@ hook fires before reaching the edict layer.
 ```bash
 python "${CLAUDE_PLUGIN_ROOT}/hooks/scripts/manage_edicts.py" list
 python "${CLAUDE_PLUGIN_ROOT}/hooks/scripts/manage_edicts.py" add ID "TEXT" [--must|--should] \
-    [--deny-edit REGEX]* [--deny-bash REGEX]* [--note NOTE] [--global]
+    [--short SHORT] [--deny-edit REGEX]* [--deny-bash REGEX]* [--note NOTE] [--global]
 python "${CLAUDE_PLUGIN_ROOT}/hooks/scripts/manage_edicts.py" remove ID [--global]
 python "${CLAUDE_PLUGIN_ROOT}/hooks/scripts/manage_edicts.py" reload   # re-read and print the loaded edicts
 python "${CLAUDE_PLUGIN_ROOT}/hooks/scripts/manage_edicts.py" path
@@ -259,6 +292,20 @@ wish-list is how a permanent constraint gets read as a temporary one.
   remove the edict.
 - **Regex is the only matcher.** AST-based / semantic matching is out of
   scope; if you need it, write a custom hook in `hooks/hooks.json`.
+- **The per-turn tag describes the edicts file as it is now.** The hook
+  works out which rows SessionStart delivered by rebuilding that injection
+  from the current file; it keeps no record of what was actually sent. An
+  edict added or reworded after the session started can therefore carry
+  the "session-start contract" tag before the contract that holds it has
+  been sent; the next SessionStart (resume or compaction) sends it, and the
+  edicts file holds the full text throughout.
+- **A message the person types that itself begins with
+  `[SYSTEM NOTIFICATION - NOT USER INPUT]` or `<task-notification>` gets no
+  per-turn reminder** (and so no edict table): the hook reads it as a
+  background-task notification when the payload carries no `origin.kind`.
+- **A second message sent within 60 seconds of the first, before any
+  assistant reply, gets no per-turn reminder either**; the first message's
+  reminder, edict table included, is still in the context of that request.
 
 The enforcement contract's history starts at the `[0.12.0]` entry of
 [`CHANGELOG.md`](../CHANGELOG.md).

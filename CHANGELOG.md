@@ -13,8 +13,62 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
-Nothing planned. The roadmap is empty by decision, not by neglect — see
-v0.32.1 for why its last two entries were retired rather than carried.
+### The per-turn injection stops multiplying
+
+Seen in one long session of a project with ten edicts, some over 1,000
+characters: the per-turn reminder plus the whole edict table, about 7.7k
+characters (11.3 KB), arrived on every prompt — including every
+background-task notification (some fifteen an hour), and two to six times
+in one message. That session's transcript had 118 model requests carrying
+it more than once.
+
+- **Why it arrived more than once in a message** (a harness behaviour, not a
+  double registration — the plugin is installed once and nothing else
+  registers the hook): queued prompts (task notifications, another
+  session's messages, a typed message) are delivered together between two
+  model calls; `UserPromptSubmit` runs once for each, and every output
+  rides in the same request. The hook now reads the tail of the payload's
+  `transcript_path` and prints nothing when its own injection from the
+  last 60 seconds comes before any assistant record. Only that positive
+  evidence skips; a missing or unfamiliar transcript injects as before.
+- **Background-task notifications get nothing.** A payload `origin.kind` of
+  `task-notification` decides when present; otherwise a prompt that starts
+  with `[SYSTEM NOTIFICATION - NOT USER INPUT]` or `<task-notification>`.
+  The markers count only at the start, so a person quoting them still gets
+  the reminder; a shape the hook cannot read injects as before. A typed
+  message that itself begins with a marker gets no reminder, and neither
+  does a second message sent within 60 seconds before any assistant reply
+  (the first one's reminder is still in that request's context); both are
+  recorded in `docs/EDICTS.md` §6. A transcript stamp without a timezone,
+  an unparseable one or a path the OS cannot name (a NUL) injects.
+- **`manage_edicts.py` drops a non-string `short` when it rewrites the
+  file**, as the loader ignores it, instead of writing `str()` of it back
+  (which the hook would then have injected as the rule).
+- **Edicts gain an optional `short`.** Per turn, an edict that has one is
+  always shown in it. The row ends with a short tag — *(short)* when
+  SessionStart delivered its full row, *(short, file)* when it did not
+  (`zh`: `*（简写）*` / `*（简写·文件）*`) — and one legend line under the table
+  says, once per injection, where each tag's full text is: the
+  session-start contract, or Read `<edicts file>` / run
+  `/cc-enforcer:edict list`. The edicts file path is written once, not on
+  every short row (a first draft repeated it per row: about 70 characters
+  each); the legend names only the tags the table uses, stays under the
+  kept rows when the cap clips the table, and counts against the cap. At SessionStart the table
+  is clipped to stay under the 10,000-character hook cap (six of the ten
+  rows in the session above); now, before any row is dropped, edicts with a
+  `short` are downgraded to it from the last row upwards, and only rows
+  that still do not fit are elided. Edicts without `short` are unchanged
+  in both places; rows keep file order (there is no `must`-first
+  ordering, before or now). Hard enforcement reads only the patterns.
+  `manage_edicts.py add --short`; `list` prints both forms. For that
+  project's file (measured from a clone with a 23-character root): per turn
+  7,688 characters without any `short` (unchanged), 4,641 with a first-
+  sentence `short` on every edict, 4,692 with the seven short sentences
+  written for it (three edicts are short already); at SessionStart 4 of 10
+  rows today (6 elided), and with those seven shorts all 10 rows fit — 4 in
+  full, 6 in short form, none elided.
+
+779 → 803 tests.
 
 ## [0.42.0] — 2026-10-02
 

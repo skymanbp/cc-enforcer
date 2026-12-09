@@ -80,6 +80,35 @@ class TestLoader(_EdictsBase):
             os.environ.clear()
             os.environ.update(old)
 
+    def test_short_is_loaded_and_a_non_string_short_is_dropped(self) -> None:
+        """`short` is optional; a value that is not a string is ignored.
+
+        It is shown INSTEAD of `text` on some turns, so it is not coerced
+        the way `note` is: `str(["x"])` would put a Python list literal in
+        front of the agent as the rule.
+        """
+        self.write_edicts("""
+            [[edicts]]
+            id = "E01"
+            text = "No mongoose anywhere; the project migrated to prisma."
+            short = "  No mongoose; use prisma.  "
+
+            [[edicts]]
+            id = "E02"
+            text = "no axios"
+            short = ["no axios"]
+
+            [[edicts]]
+            id = "E03"
+            text = "no lodash"
+        """)
+        loaded = {e.id: e for e in self._load_in_env()}
+        self.assertEqual(loaded["E01"].short, "No mongoose; use prisma.")
+        self.assertEqual(loaded["E02"].short, "")
+        self.assertEqual(loaded["E03"].short, "")
+        self.assertEqual(loaded["E02"].text, "no axios",
+                         "a bad `short` must not cost the edict itself")
+
     def test_non_string_severity_does_not_raise(self) -> None:
         """v0.25.1 — `severity = ["must"]` is valid TOML.
 
@@ -580,6 +609,53 @@ class TestManageCLI(_ManageCLIBase):
         # And the file actually says severity = "should".
         f = self.proj / ".claude" / "cc-enforcer" / "edicts.toml"
         self.assertIn('severity = "should"', f.read_text(encoding="utf-8"))
+
+    def test_add_short_persists_and_list_shows_both_forms(self) -> None:
+        rc, _, err = self._run(
+            "add", "E01", "Every API call goes through src/api/client.ts.",
+            "--short", "API calls: client.ts only.",
+        )
+        self.assertEqual(rc, 0, err)
+        # A second add rewrites the whole file: the first edict's short
+        # must survive that re-serialisation.
+        rc, _, err = self._run("add", "E02", "no lodash")
+        self.assertEqual(rc, 0, err)
+        f = self.proj / ".claude" / "cc-enforcer" / "edicts.toml"
+        self.assertIn('short = "API calls: client.ts only."',
+                      f.read_text(encoding="utf-8"))
+        rc, out, _ = self._run("list")
+        self.assertEqual(rc, 0)
+        self.assertIn("Every API call goes through src/api/client.ts.", out)
+        self.assertIn("short: API calls: client.ts only.", out)
+        self.assertEqual(out.count("short:"), 1,
+                         "an edict without `short` must not print the line")
+
+    def test_rewrite_drops_a_non_string_short_and_keeps_the_others(self) -> None:
+        """A non-string `short` is dropped on rewrite, never stringified.
+
+        The loader ignores it; writing `str(["x"])` back would make the
+        hook inject the literal "['x']" as the rule from then on.
+        """
+        f = self.proj / ".claude" / "cc-enforcer" / "edicts.toml"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(
+            '[[edicts]]\nid = "E01"\ntext = "list short"\nshort = ["x"]\n\n'
+            '[[edicts]]\nid = "E02"\ntext = "int short"\nshort = 5\n\n'
+            '[[edicts]]\nid = "E03"\ntext = "good"\nshort = "Good short."\n',
+            encoding="utf-8")
+        for argv in (("add", "E04", "another"), ("remove", "E04")):
+            with self.subTest(argv=argv):
+                rc, _, err = self._run(*argv)
+                self.assertEqual(rc, 0, err)
+                if argv[0] == "add":
+                    self.assertIn("is not a string", err)
+                import tomllib
+                data = tomllib.loads(f.read_text(encoding="utf-8"))
+                by_id = {e["id"]: e for e in data["edicts"]}
+                self.assertNotIn("short", by_id["E01"])
+                self.assertNotIn("short", by_id["E02"])
+                self.assertEqual(by_id["E03"]["short"], "Good short.")
+                self.assertEqual(by_id["E01"]["text"], "list short")
 
 
 class TestManageCLIGlobalFlag(_ManageCLIBase):

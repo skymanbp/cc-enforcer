@@ -838,5 +838,340 @@ class TestPerTurnReminder(unittest.TestCase):
                          ctx["UserPromptSubmit"])
 
 
+class _ProjectBase(unittest.TestCase):
+    """A temporary project (and home, so no global edicts leak in)."""
+
+    def setUp(self) -> None:
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.env = {"CLAUDE_PROJECT_DIR": self._tmp.name,
+                    "HOME": self._tmp.name, "USERPROFILE": self._tmp.name}
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def write_edicts(self, toml: str) -> None:
+        cfg = self.root / ".claude" / "cc-enforcer"
+        cfg.mkdir(parents=True, exist_ok=True)
+        (cfg / "edicts.toml").write_text(toml, encoding="utf-8")
+
+    def ctx(self, event: str, payload: dict | None = None) -> str | None:
+        """The injected text, or None when the hook printed nothing."""
+        rc, out, err = run_hook(
+            [INJECT, "--event", event],
+            stdin_payload=payload or {"session_id": "t",
+                                      "hook_event_name": event},
+            env_overrides=self.env,
+        )
+        self.assertEqual(rc, 0, err)
+        return None if out is None else out["hookSpecificOutput"]["additionalContext"]
+
+
+class TestEdictShortForm(_ProjectBase):
+    """An edict's `short`: always the per-turn row, SessionStart's last resort.
+
+    Every short row carries a short tag, and one legend line under the
+    table says where the full text of each tag's rows is — and is true:
+    the session-start contract when SessionStart delivered that row in
+    full, the edicts file (path + `/cc-enforcer:edict list`) otherwise.
+    The path is written once per injection, not once per row.
+    """
+
+    TEXT = ("Every HTTP call goes through src/api/client.ts, which owns "
+            "retries, auth headers and the error mapping; no bare fetch.")
+    SHORT = "HTTP only through src/api/client.ts."
+
+    @staticmethod
+    def _strings(lang: str = "en") -> dict:
+        from lib import edicts as edicts_lib
+        return edicts_lib._INJECT_STRINGS[lang]
+
+    def _path(self) -> Path:
+        return self.root / ".claude" / "cc-enforcer" / "edicts.toml"
+
+    def _contract_tag(self) -> str:
+        return self._strings()["short_tag"]
+
+    def _file_tag(self) -> str:
+        return self._strings()["short_file_tag"]
+
+    def _file_legend(self) -> str:
+        return self._strings()["legend_file"].format(path=self._path())
+
+    def _edict(self, eid: str, text: str, short: str = "") -> str:
+        out = f'[[edicts]]\nid = "{eid}"\ntext = "{text}"\n'
+        return out + (f'short = "{short}"\n' if short else "")
+
+    def test_short_delivered_in_full_gets_the_contract_tag(self) -> None:
+        self.write_edicts(self._edict("E01", self.TEXT, self.SHORT))
+        start = self.ctx("SessionStart")
+        turn = self.ctx("UserPromptSubmit")
+        self.assertIn(self.TEXT, start)
+        self.assertNotIn(self.SHORT, start)
+        self.assertIn(f"| {self.SHORT} {self._contract_tag()} |", turn)
+        self.assertIn("> " + self._strings()["legend_contract"] + "\n", turn)
+        self.assertNotIn(str(self._path()), turn,
+                         "no file-tagged row, so the legend names no file")
+        self.assertNotIn(self.TEXT, turn)
+
+    def test_short_not_delivered_in_full_names_the_file(self) -> None:
+        """Elided (or downgraded) at SessionStart: the tag points at the file."""
+        too_long = "Never edit generated files; " + "regenerate them. " * 400
+        self.write_edicts(
+            self._edict("E01", too_long[:200], "")       # fills nothing
+            + self._edict("E02", "x " * 2000, "")        # cannot fit, no short
+            + self._edict("E03", self.TEXT, self.SHORT))  # after the cut
+        start = self.ctx("SessionStart")
+        turn = self.ctx("UserPromptSubmit")
+        self.assertNotIn("| `E03` |", start, "fixture: E03 must be elided")
+        self.assertIn("elided to stay under", start)
+        self.assertIn(f"| {self.SHORT} {self._file_tag()} |", turn)
+        self.assertIn("> " + self._file_legend() + "\n", turn)
+        self.assertNotIn(self._strings()["legend_contract"], turn)
+
+    def test_both_kinds_share_one_legend_and_the_path_appears_once(self) -> None:
+        """Contract rows and file rows in one table: two tags, one legend,
+        and the edicts file path exactly once in each injection."""
+        long_text = "Never edit generated files; " + "regenerate them. " * 150
+        self.write_edicts(
+            self._edict("E01", self.TEXT, self.SHORT)        # kept in full
+            + self._edict("E02", long_text, "Do not edit generated files."))
+        start = self.ctx("SessionStart")
+        turn = self.ctx("UserPromptSubmit")
+        self.assertIn(self.TEXT, start, "fixture: E01 full at start")
+        self.assertIn(f"| Do not edit generated files. {self._file_tag()} |",
+                      start, "fixture: E02 downgraded at start")
+        self.assertIn(f"| {self.SHORT} {self._contract_tag()} |", turn)
+        self.assertIn(f"| Do not edit generated files. {self._file_tag()} |",
+                      turn)
+        s = self._strings()
+        legend = ("> " + s["legend_contract"] + s["legend_join"]
+                  + self._file_legend() + "\n")
+        self.assertIn(legend, turn)
+        for event, text in (("SessionStart", start), ("UserPromptSubmit", turn)):
+            with self.subTest(event=event):
+                self.assertEqual(text.count(str(self._path())), 1, text)
+
+    def test_session_start_downgrades_before_it_drops(self) -> None:
+        long_text = "Never edit generated files; " + "regenerate them. " * 150
+        other = "Keep the changelog current; " + "every user-visible change. " * 40
+        self.write_edicts(
+            self._edict("E01", long_text, "Never edit generated files.")
+            + self._edict("E02", other))
+        start = self.ctx("SessionStart")
+        self.assertNotIn("elided to stay under", start,
+                         "downgrading E01 must make room before any drop")
+        self.assertIn(f"| Never edit generated files. {self._file_tag()} |",
+                      start)
+        self.assertIn("> " + self._file_legend() + "\n", start)
+        self.assertNotIn(long_text.strip(), start)
+        self.assertIn(other.strip(), start, "a row without short stays full")
+        turn = self.ctx("UserPromptSubmit")
+        self.assertIn(f"| Never edit generated files. {self._file_tag()} |",
+                      turn, "downgraded at start = not delivered in full")
+        self.assertIn(other.strip(), turn)
+
+    def test_rows_that_still_do_not_fit_are_elided_after_downgrading(self) -> None:
+        long_text = "Never edit generated files; " + "regenerate them. " * 150
+        self.write_edicts(
+            self._edict("E01", long_text, "Never edit generated files.")
+            + self._edict("E02", "y " * 2500))
+        start = self.ctx("SessionStart")
+        self.assertIn(f"| Never edit generated files. {self._file_tag()} |",
+                      start)
+        self.assertNotIn("| `E02` |", start)
+        self.assertIn("1 edict(s) elided", start)
+        self.assertIn("> " + self._file_legend() + "\n", start,
+                      "the cut must keep the legend of a kept tagged row")
+        from inject_context_impl import OUTPUT_CAP
+        self.assertLessEqual(len(start), OUTPUT_CAP)
+
+    def test_an_edict_without_short_is_unchanged_in_both_places(self) -> None:
+        self.write_edicts(self._edict("E01", self.TEXT))
+        for event in ("SessionStart", "UserPromptSubmit"):
+            with self.subTest(event=event):
+                ctx = self.ctx(event)
+                self.assertIn(f"| {self.TEXT} |", ctx)
+                self.assertNotIn(self._contract_tag(), ctx)
+                self.assertNotIn(self._file_tag(), ctx)
+                self.assertNotIn(str(self._path()), ctx)
+
+    def test_render_short_ids_without_a_short_renders_text(self) -> None:
+        from lib import edicts as edicts_lib
+        e = edicts_lib.Edict(id="E01", text="full rule", severity="must")
+        block = edicts_lib.render_injection(
+            [e], lang="en", short_ids=frozenset({"E01"}))
+        self.assertIn("| full rule |", block)
+        self.assertFalse(edicts_lib.has_short_tag(block))
+
+    def test_tags_and_legend_are_translated(self) -> None:
+        from lib import edicts as edicts_lib
+        e = edicts_lib.Edict(id="E01", text="全文", severity="must",
+                             short="简写")
+        zh = self._strings("zh")
+        in_contract = edicts_lib.render_injection(
+            [e], lang="zh", short_ids=frozenset({"E01"}),
+            in_contract=frozenset({"E01"}))
+        self.assertIn(f"| 简写 {zh['short_tag']} |", in_contract)
+        self.assertIn("> " + zh["legend_contract"] + "\n", in_contract)
+        elsewhere = edicts_lib.render_injection(
+            [e], lang="zh", short_ids=frozenset({"E01"}))
+        self.assertIn(f"| 简写 {zh['short_file_tag']} |", elsewhere)
+        self.assertIn("/cc-enforcer:edict list", elsewhere)
+        for line in elsewhere.splitlines():
+            self.assertEqual(edicts_lib.is_short_legend(line),
+                             line.startswith("> *（简写"), line)
+        for key in ("short_tag", "short_file_tag", "legend_contract",
+                    "legend_file"):
+            self.assertNotEqual(zh[key], self._strings("en")[key], key)
+
+
+NOTIFICATION = (
+    "[SYSTEM NOTIFICATION - NOT USER INPUT]\n"
+    "This is an automated background-task event, NOT a message from the "
+    "user.\n\n<task-notification>\n<task-id>b1</task-id>\n"
+    "<status>completed</status>\n</task-notification>"
+)
+
+
+def _ups(prompt: object = None, **extra: object) -> dict:
+    payload: dict = {"session_id": "t", "hook_event_name": "UserPromptSubmit"}
+    if prompt is not None:
+        payload["prompt"] = prompt
+    payload.update(extra)
+    return payload
+
+
+class TestNotificationsGetNoReminder(_ProjectBase):
+    """A prompt the harness submits for a background task gets nothing."""
+
+    def test_notification_prompts_inject_nothing(self) -> None:
+        for label, prompt in [
+            ("system frame", NOTIFICATION),
+            ("bare element", "<task-notification>\n<task-id>b1</task-id>\n"
+                             "</task-notification>"),
+            ("leading whitespace", "\n  " + NOTIFICATION),
+        ]:
+            with self.subTest(case=label):
+                self.assertIsNone(self.ctx("UserPromptSubmit", _ups(prompt)))
+
+    def test_structural_origin_decides_first(self) -> None:
+        self.assertIsNone(self.ctx("UserPromptSubmit", _ups(
+            "build finished", origin={"kind": "task-notification"})))
+        # "human" is the person even when the text looks like a notice.
+        self.assertIsNotNone(self.ctx("UserPromptSubmit", _ups(
+            NOTIFICATION, origin={"kind": "human"})))
+
+    def test_a_person_quoting_the_markers_still_gets_the_reminder(self) -> None:
+        for prompt in (
+            "Why did I get '[SYSTEM NOTIFICATION - NOT USER INPUT]' here?",
+            "explain this: <task-notification><task-id>x</task-id>",
+        ):
+            with self.subTest(prompt=prompt):
+                ctx = self.ctx("UserPromptSubmit", _ups(prompt))
+                self.assertIsNotNone(ctx)
+                self.assertIn("cc-enforcer root:", ctx)
+
+    def test_an_unreadable_shape_gets_the_reminder(self) -> None:
+        for label, payload in [
+            ("no prompt", _ups()),
+            ("prompt is a list", _ups([{"type": "text", "text": NOTIFICATION}])),
+            ("origin kind not a string", _ups("hello", origin={"kind": 7})),
+        ]:
+            with self.subTest(case=label):
+                self.assertIsNotNone(self.ctx("UserPromptSubmit", payload))
+
+    def test_session_start_is_never_skipped(self) -> None:
+        self.assertIsNotNone(self.ctx("SessionStart", {
+            "session_id": "t", "hook_event_name": "SessionStart",
+            "prompt": NOTIFICATION}))
+
+
+class TestOneReminderPerModelRequest(_ProjectBase):
+    """Several prompts delivered between two model calls get one reminder.
+
+    The harness runs UserPromptSubmit once per queued prompt and sends all
+    of their outputs in the next request; without this the reminder and
+    the edict table arrived two to six times in one message.
+    """
+
+    @staticmethod
+    def _stamp(seconds_ago: float = 0.0) -> str:
+        from datetime import datetime, timedelta, timezone
+        when = datetime.now(timezone.utc) - timedelta(seconds=seconds_ago)
+        return when.isoformat().replace("+00:00", "Z")
+
+    def _injection(self, seconds_ago: float = 0.0,
+                   content: str = "<!-- cc-enforcer root: /x -->\nreminder",
+                   ) -> dict:
+        return {"type": "attachment", "timestamp": self._stamp(seconds_ago),
+                "attachment": {"type": "hook_additional_context",
+                               "hookEvent": "UserPromptSubmit",
+                               "content": [content]}}
+
+    def _transcript(self, *records: dict) -> str:
+        import json
+        path = self.root / "transcript.jsonl"
+        path.write_text(
+            "".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+        return str(path)
+
+    ASSISTANT = {"type": "assistant", "message": {"content": "done"}}
+    USER = {"type": "user", "message": {"content": "next"}}
+
+    def _turn(self, transcript: str) -> str | None:
+        return self.ctx("UserPromptSubmit",
+                        _ups("go on", transcript_path=transcript))
+
+    def test_second_prompt_in_the_same_request_gets_nothing(self) -> None:
+        path = self._transcript(self.ASSISTANT, self.USER, self._injection(),
+                                self.USER)
+        self.assertIsNone(self._turn(path))
+
+    def test_a_model_reply_since_then_means_a_new_request(self) -> None:
+        path = self._transcript(self.USER, self._injection(), self.ASSISTANT,
+                                self.USER)
+        self.assertIsNotNone(self._turn(path))
+
+    def test_an_old_injection_without_a_reply_does_not_count(self) -> None:
+        # A prompt a hook blocked leaves an injection and no reply; the
+        # person's next prompt, minutes later, keeps its reminder.
+        path = self._transcript(self.ASSISTANT, self._injection(600),
+                                self.USER)
+        self.assertIsNotNone(self._turn(path))
+
+    def test_another_hooks_injection_does_not_count(self) -> None:
+        path = self._transcript(self.ASSISTANT, self._injection(
+            content="<cc-memory-recall>3 memories</cc-memory-recall>"))
+        self.assertIsNotNone(self._turn(path))
+
+    def test_no_or_missing_transcript_injects(self) -> None:
+        self.assertIsNotNone(self._turn(str(self.root / "absent.jsonl")))
+        self.assertIsNotNone(self.ctx("UserPromptSubmit", _ups("hi")))
+
+    def test_a_stamp_without_zone_or_unparseable_injects(self) -> None:
+        from datetime import datetime
+        for label, stamp in [
+            ("no timezone, local now", datetime.now().isoformat()),
+            ("unparseable", "yesterday"),
+        ]:
+            with self.subTest(case=label):
+                record = self._injection()
+                record["timestamp"] = stamp
+                path = self._transcript(self.ASSISTANT, record, self.USER)
+                self.assertIsNotNone(self._turn(path))
+
+    def test_a_transcript_path_with_a_nul_injects(self) -> None:
+        # ctx() asserts exit code 0.
+        self.assertIsNotNone(self.ctx("UserPromptSubmit", _ups(
+            "go on", transcript_path=str(self.root / "a\x00b.jsonl"))))
+
+    def test_the_verdict_is_found_beyond_the_first_window(self) -> None:
+        big = {"type": "user", "message": {"content": "y" * (ic._TAIL_WINDOW * 2)}}
+        path = self._transcript(self.ASSISTANT, self._injection(), big)
+        self.assertIsNone(self._turn(path))
+
+
 if __name__ == "__main__":
     unittest.main()

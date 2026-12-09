@@ -6,8 +6,8 @@ edicts.toml file from the command line.
 
 Subcommands:
   list                       Print all currently loaded edicts.
-  add ID TEXT [--must|--should] [--deny-edit REGEX]* [--deny-bash REGEX]*
-                             Append a new edict to the project edicts.toml.
+  add ID TEXT [--must|--should] [--short SHORT] [--deny-edit REGEX]*
+      [--deny-bash REGEX]*   Append a new edict to the project edicts.toml.
   remove ID                  Remove the edict with the given id.
   reload                     Re-print the loaded edicts (sanity check).
   path                       Print the resolved edicts.toml location.
@@ -58,6 +58,8 @@ _HEADER = """# cc-enforcer — Imperial Edicts (圣旨) file
 #   [[edicts]]
 #   id = "E01"                  # unique short id
 #   text = "..."                # what the agent should see (imperative)
+#   short = "..."               # optional one- or two-sentence form the
+#                               # per-turn reminder may show instead
 #   severity = "must"           # "must" -> physically DENY on match
 #                               # "should" -> soft reminder only
 #   deny_edit = ['''regex''']   # patterns matched against Edit/Write
@@ -171,6 +173,19 @@ def _dump_edict(e: dict) -> str:
     parts = ["[[edicts]]"]
     parts.append(f'id = "{_toml_basic_string(str(e["id"]))}"')
     parts.append(f'text = "{_toml_basic_string(str(e.get("text", "")))}"')
+    # `short` is the one field NOT coerced with `str()`: the hook shows it
+    # instead of `text`, so `short = ["x"]` rewritten as the string "['x']"
+    # would become the rule the agent reads. The loader drops a non-string
+    # `short` (`lib/edicts._parse_one`); the writer drops it the same way.
+    short = e.get("short", "")
+    if not isinstance(short, str):
+        sys.stderr.write(
+            f"[cc-enforcer edicts] edict {e['id']}: short {short!r} is not "
+            f"a string, dropping it from the rewritten file\n")
+        short = ""
+    short = short.strip()
+    if short:
+        parts.append(f'short = "{_toml_basic_string(short)}"')
     sev = e.get("severity", "must")
     parts.append(f'severity = "{_toml_basic_string(str(sev))}"')
     note = e.get("note", "")
@@ -249,6 +264,8 @@ def cmd_list(_: argparse.Namespace) -> int:
             hard = " (soft-only)"
         print(f"  [{e.id}] {sev}{hard}")
         print(f"    {e.text}")
+        if e.short:
+            print(f"    short: {e.short}")
         if e.note:
             print(f"    note: {e.note}")
     return 0
@@ -262,6 +279,8 @@ def cmd_add(args: argparse.Namespace) -> int:
         return 1
     sev = "should" if args.should else "must"
     new = {"id": args.id, "text": args.text, "severity": sev}
+    if args.short:
+        new["short"] = args.short
     if args.note:
         new["note"] = args.note
     if args.deny_edit:
@@ -355,6 +374,12 @@ def main() -> int:
         help="Regex matched against Bash commands. May repeat.",
     )
     p_add.add_argument("--note", help="Optional rationale shown in deny reason.")
+    p_add.add_argument(
+        "--short",
+        help="Optional one- or two-sentence form of TEXT for the per-turn "
+        "reminder; the session-start contract shows TEXT unless the "
+        "hook-output cap forces the short form.",
+    )
     p_add.add_argument(
         "--global", action="store_true", dest="global_",
         help="Write to personal global ~/.claude/cc-enforcer/edicts.toml "

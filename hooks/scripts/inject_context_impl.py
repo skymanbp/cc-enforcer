@@ -197,7 +197,7 @@ def build_context(prompt_filename: str, body: str, edict_block: str = "") -> str
     changes length, so the split is computed from the actual strings.
     """
     header = _HEADER.format(root=PLUGIN_ROOT, fname=prompt_filename)
-    if len(header) + len(body) + len(edict_block) <= OUTPUT_CAP:
+    if _fits(prompt_filename, body, edict_block):
         return header + body + edict_block
     room = OUTPUT_CAP - len(header) - len(body) - len(_EDICTS_ELIDED)
     if room <= 0:
@@ -227,6 +227,17 @@ def build_context(prompt_filename: str, body: str, edict_block: str = "") -> str
     )
 
 
+def _fits(prompt_filename: str, body: str, edict_block: str) -> bool:
+    """Whether the injection goes out whole, with nothing elided.
+
+    One definition for build_context and for the SessionStart downgrade
+    loop (`_session_start_parts`), which stops shortening rows the moment
+    this holds.
+    """
+    header = _HEADER.format(root=PLUGIN_ROOT, fname=prompt_filename)
+    return len(header) + len(body) + len(edict_block) <= OUTPUT_CAP
+
+
 def _clip_edicts(block: str, room: int) -> tuple[str, int]:
     """Keep as many whole edicts as `room` allows; report how many were cut.
 
@@ -241,19 +252,34 @@ def _clip_edicts(block: str, room: int) -> tuple[str, int]:
     never contains (it is a markdown table), so any over-cap injection
     silently dropped EVERY edict while the elision notice reported 0 cut —
     exactly the unfounded-claim shape this plugin exists to block.
+
+    A cut also drops everything under the table, and with it the legend
+    that says where the full text of a tagged short row is
+    (`edicts_lib.render_injection`). The legend is carried under the kept
+    rows whenever one of them carries a tag, and counted against `room`
+    like the rows, so a kept tag is never left unexplained.
     """
     lines = block.splitlines(keepends=True)
     starts = _entry_starts(lines)
     total = len(starts)
     if not total:
         return ("", 0)
+    legend = "".join(
+        line for line in lines[starts[-1] + 1:]
+        if edicts_lib.is_short_legend(line))
     kept_upto = 0
+    kept = ""
     for idx, start in enumerate(starts):
         end = starts[idx + 1] if idx + 1 < total else len(lines)
-        if len("".join(lines[:end])) > room:
+        candidate = "".join(lines[:end])
+        if (end < len(lines) and legend
+                and edicts_lib.has_short_tag("".join(lines[starts[0]:end]))):
+            candidate += "\n" + legend
+        if len(candidate) > room:
             break
         kept_upto = end
-    return ("".join(lines[:kept_upto]), total - sum(
+        kept = candidate
+    return (kept, total - sum(
         1 for start in starts if start < kept_upto
     ))
 
@@ -351,11 +377,20 @@ def main() -> int:
         # exclusion hint.
         # Rationale: a read failure must never block the injection.
         pass
+    payload = _payload_dict(raw_payload)
     # The session id is only ever consumed by auto-GC, which runs on
-    # SessionStart; parsing the payload on every prompt bought nothing.
+    # SessionStart.
     session_id = _session_id_from(raw_payload) if is_session_start else None
 
+    # Per-turn only: a prompt the person did not type gets no reminder, and
+    # neither does a second prompt that reaches the model in the same
+    # request as one that already got it. Nothing is printed, so nothing is
+    # added; SessionStart is never skipped.
+    if not is_session_start and _skip_per_turn(payload):
+        return 0
+
     prompt_filename = EVENT_TO_PROMPT[event]
+    lang = _resolved_lang()
     additional_context = load_prompt(prompt_filename)
 
     # Append 圣旨 / Imperial Edicts (user-defined edicts) to BOTH
@@ -377,15 +412,31 @@ def main() -> int:
     edict_block = ""
     try:
         loaded = edicts_lib.load()
-        # The per-turn reminder gets the table without its intro / footer
-        # sentences: SessionStart already explained must / should, and the
-        # per-turn payload is re-sent on every prompt.
-        block = edicts_lib.render_injection(
-            loaded, lang=_resolved_lang(), chrome=is_session_start,
-        )
-        if block:
-            edict_block = "\n" + block
-            additional_context = additional_context.rstrip()
+        if is_session_start:
+            additional_context, edict_block, _ = _session_start_parts(
+                additional_context, loaded, lang)
+        else:
+            # The per-turn reminder gets the table without its intro /
+            # footer sentences (SessionStart explained must / should; the
+            # per-turn payload is re-sent on every prompt), and every edict
+            # that has a `short` in its short form. Such a row carries a tag,
+            # and the legend under the table says where the full text is:
+            # the session-start contract when SessionStart delivered that
+            # row in full, the edicts file otherwise.
+            in_contract: frozenset[str] = frozenset()
+            try:
+                in_contract = _session_start_row_ids(loaded, lang)
+            except Exception as e:
+                # because a failure here must cost only the contract tag:
+                # every short row then points at the edicts file, which
+                # holds the full text in every case
+                sys.stderr.write(
+                    f"[cc-enforcer] session-start rows unknown: {e}\n")
+            additional_context, edict_block = _with_edicts(
+                additional_context, loaded, lang, chrome=False,
+                short_ids=frozenset(e.id for e in loaded if e.short),
+                in_contract=in_contract,
+            )
     except Exception as e:
         # Never let an edicts bug brick the injection.
         sys.stderr.write(f"[cc-enforcer] edicts injection failed: {e}\n")
@@ -412,6 +463,258 @@ def main() -> int:
     return 0
 
 
+def _with_edicts(
+    body: str, loaded: list, lang: str, *, chrome: bool,
+    short_ids: frozenset[str] = frozenset(),
+    in_contract: frozenset[str] = frozenset(),
+) -> tuple[str, str]:
+    """The contract body and the edict block, shaped as build_context takes them.
+
+    One definition for every place that needs the shape: `main` (per
+    turn) and `_session_start_parts`, which SessionStart and the per-turn
+    `_session_start_row_ids` both go through, so the per-turn answer is
+    computed from the injection SessionStart really sends.
+    """
+    block = edicts_lib.render_injection(
+        loaded, lang=lang, chrome=chrome, short_ids=short_ids,
+        in_contract=in_contract,
+    )
+    if not block:
+        return body, ""
+    return body.rstrip(), "\n" + block
+
+
+# A rendered edict row and its id (lib/edicts.py render_injection).
+_EDICT_ROW_ID = re.compile(r"^\|\s*`([^`]*)`")
+
+
+def _session_start_parts(
+    body: str, loaded: list, lang: str,
+) -> tuple[str, str, frozenset[str]]:
+    """SessionStart's body and edict block, and the ids it shortened.
+
+    SessionStart renders every edict's full `text` while the injection
+    fits under OUTPUT_CAP. When it does not, edicts that have a `short` are
+    downgraded to it one at a time — the last row first, so the rows
+    build_context keeps longest (it keeps a prefix of the table, in file
+    order) are the last to lose their full text — until it fits or no
+    `short` is left. A downgraded row carries the file tag, and the legend
+    line under the table names the edicts file once; `_fits` measures the
+    block with that legend in it. Only what still does not fit is then
+    elided by build_context,
+    with its elision note; edicts without `short` are never downgraded.
+    """
+    fname = EVENT_TO_PROMPT["SessionStart"]
+    pending = [e.id for e in reversed(loaded) if e.short]
+    shortened: list[str] = []
+    while True:
+        out_body, block = _with_edicts(
+            body, loaded, lang, chrome=True,
+            short_ids=frozenset(shortened),
+        )
+        if not pending or _fits(fname, out_body, block):
+            return out_body, block, frozenset(shortened)
+        shortened.append(pending.pop(0))
+
+
+def _session_start_row_ids(loaded: list, lang: str) -> frozenset[str]:
+    """Ids of the edicts whose FULL row the SessionStart injection delivers.
+
+    A per-turn short row gets the tag the legend explains as "full text in
+    the session-start contract" only for these; any other short row gets
+    the tag the legend explains with the edicts file. A
+    row is excluded when SessionStart elided it under OUTPUT_CAP (measured:
+    6 of 10 rows for one real project file) or downgraded it to its own
+    short form. The SessionStart injection is rebuilt here through
+    `_session_start_parts` and `build_context`, the functions SessionStart
+    itself runs, so the answer cannot drift from what is sent.
+
+    It is the injection for the edicts file as it is NOW. An edict added or
+    reworded after the session started gets the contract mark per turn
+    although the contract the session got at start predates it; the next
+    SessionStart (resume, compaction) carries it. Recorded in
+    docs/EDICTS.md §3.
+    """
+    if not any(e.short for e in loaded):
+        return frozenset()  # no short row needs a mark; skip the contract
+    fname = EVENT_TO_PROMPT["SessionStart"]
+    body, block, shortened = _session_start_parts(
+        load_prompt(fname), loaded, lang)
+    sent = build_context(fname, body, block)
+    kept: set[str] = set()
+    for line in block.splitlines():
+        m = _EDICT_ROW_ID.match(line)
+        if m and line in sent and m.group(1) not in shortened:
+            kept.add(m.group(1))
+    return frozenset(kept)
+
+
+# --------------------------------------------------------------------------- #
+# Prompts that get no per-turn reminder.
+#
+# UserPromptSubmit fires for every prompt the harness submits, not only the
+# ones the person types: a background task finishing arrives as a prompt
+# too, and in a long session with many background tasks that re-sent the
+# whole reminder plus the edict table (9-10 KB in the session that showed
+# it) for each of them. And when several queued prompts are delivered
+# between two model calls — a task notification, another session's message,
+# a typed message — the hook runs once per prompt and all of the outputs
+# reach the model in ONE request; that session's transcript had 118
+# requests carrying the block twice or more, up to six times.
+# --------------------------------------------------------------------------- #
+
+# Text a harness notification starts with. Matched only at the very start
+# (after whitespace), so a person quoting these words mid-message still
+# gets the reminder.
+_BACKGROUND_PROMPT_PREFIXES = (
+    "[SYSTEM NOTIFICATION - NOT USER INPUT]",
+    "<task-notification>",
+)
+
+# `origin.kind` values that mean "not typed by the person". The transcript
+# records a queued prompt's origin in this shape ({"kind": "human"} /
+# {"kind": "task-notification", ...} / {"kind": "peer", ...}); a payload
+# that carries it is answered from it, one without it from the text.
+_BACKGROUND_ORIGIN_KINDS = frozenset({"task-notification"})
+
+
+def _payload_dict(raw: str) -> dict:
+    """The drained hook payload as a dict; {} for anything else."""
+    if not raw.strip():
+        return {}
+    try:
+        payload = json.loads(raw)
+    except (ValueError, RecursionError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _skip_per_turn(payload: dict) -> bool:
+    """Whether this UserPromptSubmit gets no reminder at all (see above).
+
+    Fails towards the reminder: any error while deciding injects.
+    """
+    try:
+        return (_is_background_prompt(payload)
+                or _already_injected_for_this_request(
+                    payload.get("transcript_path")))
+    except Exception as e:
+        # because a bug in the skip decision must not drop the reminder
+        sys.stderr.write(f"[cc-enforcer] per-turn skip check failed: {e}\n")
+        return False
+
+
+def _is_background_prompt(payload: dict) -> bool:
+    """True only when the payload shows the prompt is a harness notification.
+
+    A structural `origin.kind` decides when present — "human" is the
+    person even if the text looks like a notification. Otherwise the
+    prompt's leading text decides. Anything this cannot read (no prompt, a
+    prompt that is not a string, an unknown shape) is False: when the hook
+    cannot tell, it injects as before.
+    """
+    origin = payload.get("origin")
+    if isinstance(origin, dict) and isinstance(origin.get("kind"), str):
+        return origin["kind"] in _BACKGROUND_ORIGIN_KINDS
+    prompt = payload.get("prompt")
+    if not isinstance(prompt, str):
+        return False
+    return prompt.lstrip().startswith(_BACKGROUND_PROMPT_PREFIXES)
+
+
+# The transcript tail searched for this hook's own earlier injection: start
+# with the last 64 KiB, grow eightfold, give up (inject) past 4 MiB.
+_TAIL_WINDOW = 64 * 1024
+_TAIL_GROWTH = 8
+_TAIL_LIMIT = 4 * 1024 * 1024
+# An earlier injection with no model reply after it is the same request
+# only while it is this recent. The prompts of one delivery are submitted
+# within a few seconds of each other (about 0.3 s apart in the session
+# above); a prompt that a hook blocked leaves no reply either, and the
+# person's next prompt, seconds to minutes later, must not lose its
+# reminder to it.
+_SAME_REQUEST_SECONDS = 60
+# What every injection of this hook starts with (_HEADER, up to the root).
+_OWN_MARK = _HEADER.split("{root}", 1)[0].encode("utf-8")
+
+
+def _already_injected_for_this_request(transcript_path: object) -> bool:
+    """True when this hook's reminder already rides on the pending request.
+
+    Read from the transcript the payload names: newest record first, our
+    own UserPromptSubmit injection seen before any assistant record means
+    no model call has happened since it was added. Only positive evidence
+    skips — a missing, unreadable or unfamiliar transcript, or no verdict
+    within _TAIL_LIMIT, answers False and the reminder is injected.
+    """
+    if not isinstance(transcript_path, str) or not transcript_path:
+        return False
+    path = Path(transcript_path)
+    try:
+        size = path.stat().st_size
+        window = _TAIL_WINDOW
+        with path.open("rb") as stream:
+            while True:
+                start = max(0, size - window)
+                stream.seek(start)
+                chunk = stream.read(size - start)
+                if start > 0:
+                    # The slice starts mid-line: drop the partial first line.
+                    cut = chunk.find(b"\n")
+                    chunk = b"" if cut < 0 else chunk[cut + 1:]
+                verdict = _tail_verdict(chunk)
+                if verdict is not None:
+                    return verdict
+                if start == 0 or window >= _TAIL_LIMIT:
+                    return False
+                window = min(window * _TAIL_GROWTH, _TAIL_LIMIT)
+    except (OSError, ValueError):
+        # ValueError: a path the OS cannot name (an embedded NUL)
+        return False
+
+
+def _tail_verdict(chunk: bytes) -> bool | None:
+    """Newest record first: our recent injection → True; an assistant
+    record → False; neither in this chunk → None (read further back)."""
+    for raw in reversed(chunk.split(b"\n")):
+        own = _OWN_MARK in raw
+        if not own and b'"assistant"' not in raw:
+            continue  # cheap filter: only these two records can decide
+        try:
+            entry = json.loads(raw.decode("utf-8", errors="replace"))
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("type") == "assistant":
+            return False
+        attachment = entry.get("attachment")
+        if (own and isinstance(attachment, dict)
+                and attachment.get("type") == "hook_additional_context"
+                and attachment.get("hookEvent") == "UserPromptSubmit"):
+            return _is_recent(entry.get("timestamp"))
+    return None
+
+
+def _is_recent(stamp: object) -> bool:
+    """Whether an ISO-8601 transcript timestamp is within _SAME_REQUEST_SECONDS."""
+    if not isinstance(stamp, str):
+        return False
+    # because only this rare branch reads a clock or parses a date
+    import time as _time
+    from datetime import datetime
+    try:
+        parsed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if parsed.tzinfo is None:
+        # because a stamp without a zone is read as local time, which is
+        # a guess: only positive evidence may skip the reminder
+        return False
+    when = parsed.timestamp()
+    return abs(_time.time() - when) <= _SAME_REQUEST_SECONDS
+
+
 def _session_id_from(raw: str) -> str | None:
     """Best-effort session id from the drained hook payload.
 
@@ -419,15 +722,7 @@ def _session_id_from(raw: str) -> str | None:
     self-exclusion hint, which is strictly better than raising here and
     losing the whole injection.
     """
-    if not raw.strip():
-        return None
-    try:
-        payload = json.loads(raw)
-    except Exception:
-        return None
-    if not isinstance(payload, dict):
-        return None
-    sid = payload.get("session_id")
+    sid = _payload_dict(raw).get("session_id")
     return sid if isinstance(sid, str) and sid.strip() else None
 
 

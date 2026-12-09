@@ -138,13 +138,44 @@ payload asymmetrically: the contract is protected whole; the edict table —
 the only unbounded part — yields, clipped at whole-row boundaries with a
 notice of how many edicts were elided (a truncated row still reads as a
 complete instruction, and a silent drop is a session governed by rules it was
-never shown). The realistic-install test holds a 120-character root plus
-three edicts under the cap for all four prompts.
+never shown). Before any row is elided at SessionStart, edicts that have a
+`short` are downgraded to it, last row first, until the injection fits
+(`_session_start_parts`, with `_fits` the one test of "fits"); only rows
+that still do not fit are elided. Clipping keeps a prefix of the table in
+file order; nothing reorders rows by severity. The realistic-install test
+holds a 120-character root plus three edicts under the cap for all four
+prompts.
 
 **Edicts.** Both injections append the project's Imperial Edicts
 ([`EDICTS.md`](./EDICTS.md)), re-read from disk on every event so an edict
 added mid-session appears on the next prompt. The per-turn table omits the
-intro and footer sentences the contract already carried.
+intro and footer sentences the contract already carried, and shows every
+edict that has an optional `short` in that form. Each short row ends with
+a short tag, and one legend line under the table says, once per injection,
+where each tag's full text is: "the session-start contract" for an edict
+whose full row SessionStart delivered — `_session_start_row_ids` answers
+that by rebuilding the SessionStart injection with the functions
+SessionStart runs — and otherwise the path of the edicts file
+`edicts_path()` resolved plus `/cc-enforcer:edict list`. A clipped table
+keeps the legend under its kept rows while one of them carries a tag
+(`_clip_edicts` counts it against the room); `_fits` measures the block
+with the legend in it. Edicts without `short` render `text` in both
+injections. The guards never read the rendered table.
+
+**Prompts that get no per-turn injection.** `UserPromptSubmit` fires for
+every prompt the harness submits, and the hook prints nothing (so adds
+nothing) in two cases. A background-task notification: an `origin.kind` of
+`task-notification` in the payload decides when present (`human` is the
+person whatever the text says); otherwise a prompt that starts, after
+whitespace, with `[SYSTEM NOTIFICATION - NOT USER INPUT]` or
+`<task-notification>`. A second prompt in one model request: the harness
+delivers several queued prompts between two model calls, runs the hook once
+for each and sends every output in the same request, so the hook reads the
+tail of the payload's `transcript_path` and skips when, newest record first,
+its own `UserPromptSubmit` injection from the last 60 seconds comes before
+any assistant record. Both fail towards the reminder: an unreadable
+payload, an unfamiliar or missing transcript, or an error in the check
+injects as before. SessionStart is never skipped.
 
 **Maintenance passes** (`SessionStart` only, after the prompt and edicts are
 loaded and before the payload is emitted, both failing open so neither can
@@ -489,7 +520,10 @@ User submits a prompt
     │
     ▼
 UserPromptSubmit → inject_context.py --event UserPromptSubmit
-    │  reads prompts/user-prompt.md + the edicts, emits the reminder
+    │  a background-task notification, or a second prompt in the same
+    │  model request → prints nothing
+    │  otherwise reads prompts/user-prompt.md + the edicts (each `short`
+    │  tagged; one legend line says where the full text is), emits the reminder
     ▼
 Agent calls Read / Edit / Write
     │

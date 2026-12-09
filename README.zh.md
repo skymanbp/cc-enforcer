@@ -127,7 +127,10 @@ Stop 钩子读 agent 即将收尾的那条回复。只要里面含完成声明�
   同一条红线）或 `~/.claude/cc-enforcer/edicts.toml`（`--global`）。
   只加载一个文件：项目级文件存在时，全局文件整个不生效。
 - **热重载** —— 每次注入、每次 Edit / Write / Bash 调用都重读，所以你可以在会话中途改正则。
-- **随合约注入，每轮再注入一次**，圣旨永远不会离开 agent 的视线。
+- **随合约注入，每轮再注入一次**，圣旨永远不会离开 agent 的视线。长圣旨可以
+  带一个简写 `short`（`--short`）：每轮的表格显示简写并带一个短标记，表格下一行
+  注明全文在哪（会话开始的合约里；合约放不下时指向圣旨文件）；会话开始时输出上限本要删掉某行时，先改用
+  它的简写保住这一行。
 - **设计上排在内置规则之后**：圣旨只能加限制，不能减。
 - **失败要响，不要静**：无法解析的严重度回落为 `must`，格式错误的圣旨自我丢弃
   并打一行 stderr 诊断，而不是把工作卡住。
@@ -163,7 +166,7 @@ Stop 钩子读 agent 即将收尾的那条回复。只要里面含完成声明�
 | 事件 | 匹配器 | 行为 | 实现 |
 |---|---|---|---|
 | `SessionStart` | — | 注入 12 条规则纪律摘要 + 回复 schema + 圣旨（默认英文，`CC_ENFORCER_LANG` 可切任意语言）。启动、恢复、清空以及每次上下文压缩后都会触发，所以合约天然不怕压缩。 | [`inject_context.py`](hooks/scripts/inject_context.py) |
-| `UserPromptSubmit` | — | 每轮注入一份短提醒（硬门、Stop 各层、回复 schema 字段名）+ 圣旨——约 2.6k 字符，因为每次提问都要为它再付一次费。 | [`inject_context.py`](hooks/scripts/inject_context.py) |
+| `UserPromptSubmit` | — | 每轮注入一份短提醒（硬门、Stop 各层、回复 schema 字段名）+ 圣旨——约 2.6k 字符，因为每次提问都要为它再付一次费。宿主提交的后台任务通知不注入；同一次模型请求里送达的第二条提问也不注入。 | [`inject_context.py`](hooks/scripts/inject_context.py) |
 | `PreToolUse` | `Read\|Edit\|Write` | 记录 read、抓 mtime 基线，拒绝改未读文件，跑上面那些内容 / 频率 / 圣旨闸门。 | [`read_guard.py`](hooks/scripts/read_guard.py) |
 | `PreToolUse` | `Bash` | 把命令词法化，拒绝绕过标志与破坏性操作，处理 read 登记，扫圣旨。 | [`bash_guard.py`](hooks/scripts/bash_guard.py) |
 | `Stop` | — | 九层完成声明决策，渲染成状态表 + 恢复指引 + 一行大白话。 | [`stop_guard.py`](hooks/scripts/stop_guard.py) |
@@ -563,7 +566,7 @@ cc-enforcer/
 │   ├── run_demo.py              #   驱动真实钩子，捕获两份 transcript
 │   ├── render_svg.py            #   transcript → 终端风格 SVG，零依赖
 │   └── out/*.svg                #   已提交的图片，由 tests/test_demo.py 钉住
-└── tests/                       # 779 个测试（python -m unittest discover tests）
+└── tests/                       # 803 个测试（python -m unittest discover tests）
     │                            # 每个文件以它覆盖的对象命名 —— 见 tests/README.md
     ├── _helpers.py              #   共享 run_hook(...) 子进程夹具
     ├── test_<hook>.py           #   黑盒子进程测试，每个钩子入口一个
@@ -576,7 +579,7 @@ cc-enforcer/
     └── test_audit_*.py          #   历次审计轮的回归套件（v026 ×2、v027）
 ```
 
-全部脚本由 [`tests/`](tests/) 里的 **779 个测试**覆盖 —— 黑盒子进程测试完全按
+全部脚本由 [`tests/`](tests/) 里的 **803 个测试**覆盖 —— 黑盒子进程测试完全按
 Claude Code 的方式拉起每个钩子，外加共享模型的单元件与四道漂移门。
 
 ---

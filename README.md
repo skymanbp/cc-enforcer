@@ -138,7 +138,11 @@ and Bash call before it lands:
   Edit / Write / Bash call, so you can iterate
   on a regex mid-session.
 - **Injected with the contract and again on every prompt**, so an edict is
-  never out of the agent's sight.
+  never out of the agent's sight. A long edict can carry a `short` form
+  (`--short`): the per-turn table shows it with a short tag, and one line
+  under the table says where the full text is (the session-start contract,
+  or the edicts file when the contract could not hold it); at session start it is the fallback that keeps a row
+  in the table when the output cap would otherwise drop it.
 - **Ordered after the built-ins by design**: an edict can add restrictions,
   never subtract them.
 - **Fails safe, not quiet**: an unparseable severity falls back to `must`, and a
@@ -176,7 +180,7 @@ Details: [`docs/EDICTS.md`](docs/EDICTS.md)
 | Event | Matcher | Behaviour | Implementation |
 |---|---|---|---|
 | `SessionStart` | — | Inject the 12-rule discipline summary + reply schema + Imperial Edicts (English by default, any language via `CC_ENFORCER_LANG`). Fires on startup, resume, clear and after every compaction, so the contract survives compaction by construction. | [`inject_context.py`](hooks/scripts/inject_context.py) |
-| `UserPromptSubmit` | — | Inject a short per-turn reminder (the hard gates, the Stop layers, the reply-schema field names) + edicts — about 2.6k characters, because every prompt pays for it again. | [`inject_context.py`](hooks/scripts/inject_context.py) |
+| `UserPromptSubmit` | — | Inject a short per-turn reminder (the hard gates, the Stop layers, the reply-schema field names) + edicts — about 2.6k characters, because every prompt pays for it again. Nothing for a background-task notification the harness submits, and nothing for a second prompt delivered in the same model request. | [`inject_context.py`](hooks/scripts/inject_context.py) |
 | `PreToolUse` | `Read\|Edit\|Write` | Record reads, capture mtime baselines, deny an edit of an unread file, run the content + frequency + edict gates. | [`read_guard.py`](hooks/scripts/read_guard.py) |
 | `PreToolUse` | `Bash` | Tokenise the command, deny bypass flags and destructive operations, process read registrations, scan edicts. | [`bash_guard.py`](hooks/scripts/bash_guard.py) |
 | `Stop` | — | The nine-layer done-claim decision, rendered as a status table + recovery + plain-language line. | [`stop_guard.py`](hooks/scripts/stop_guard.py) |
@@ -618,7 +622,7 @@ cc-enforcer/
 │   ├── run_demo.py              #   drives the real hooks, captures both transcripts
 │   ├── render_svg.py            #   transcript -> terminal SVG, zero dependencies
 │   └── out/*.svg                #   the committed images, pinned by tests/test_demo.py
-└── tests/                       # 779 black-box + unit tests (python -m unittest discover tests)
+└── tests/                       # 803 black-box + unit tests (python -m unittest discover tests)
     │                            # each file is named after what it covers — see tests/README.md
     ├── _helpers.py              #   shared run_hook(...) subprocess fixture
     ├── test_<hook>.py           #   black-box subprocess tests, one per hook entry point
@@ -631,7 +635,7 @@ cc-enforcer/
     └── test_audit_*.py          #   per-audit-round regression suites (v026 x2, v027)
 ```
 
-All scripts are covered by **779 tests** in [`tests/`](tests/) — black-box
+All scripts are covered by **803 tests** in [`tests/`](tests/) — black-box
 subprocess tests that launch each hook exactly as Claude Code does, plus unit
 tests for the shared models and the four drift gates.
 
